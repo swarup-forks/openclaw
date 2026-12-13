@@ -84,6 +84,7 @@ import { defaultRuntime } from "../../runtime.js";
 import { readConfigMachineStateRowInDatabase } from "../../state/config-machine-state-row.js";
 import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
 import { assertOpenClawStateWriteAllowedAtPath } from "../../state/openclaw-state-ownership-preflight.js";
+import { readNodeOnlyPendingTrial } from "../../update/installation-identity.js";
 import { VERSION } from "../../version.js";
 import { exitCliAfterOutput } from "../one-shot-exit.js";
 import { reportHostOwnedUpdate } from "./host-owned.js";
@@ -212,6 +213,9 @@ export async function admitUpdateCommandRun(params: {
     params.opts.dryRun === true || env[POST_CORE_UPDATE_ENV] === "1"
       ? undefined
       : await verifyRecordedDataAtRiskBeforeUpdate(env, parseUpdateTimeoutMs(params.opts.timeout));
+  const nodeOnlyTrial = await readNodeOnlyPendingTrial(params.root, env);
+  const keepsTrialRun =
+    nodeOnlyTrial !== undefined && getUpdateRun(nodeOnlyTrial.runId, { env })?.status === "running";
   params.assertCurrent?.();
   const reportResult = params.opts.dryRun !== true && (await readUpdateResultPolicy(env));
   assertUpdatePackageActivationAdmission(params.root, {
@@ -232,7 +236,7 @@ export async function admitUpdateCommandRun(params: {
       reportResult,
       origin: { driver, admission: { owner: "installed" } },
       supersedeStaleIdentityless:
-        !env[UPDATE_RUN_ID_ENV]?.trim() && env[POST_CORE_UPDATE_ENV] !== "1",
+        !env[UPDATE_RUN_ID_ENV]?.trim() && env[POST_CORE_UPDATE_ENV] !== "1" && !keepsTrialRun,
       target: {
         channel: params.opts.channel,
         tag: params.opts.tag,

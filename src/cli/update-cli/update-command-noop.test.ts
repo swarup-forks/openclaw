@@ -7,6 +7,13 @@ const boundary = vi.hoisted(() => ({
   contexts: vi.fn(),
   maintenance: vi.fn(),
   finish: vi.fn(),
+  admit: vi.fn(),
+  retire: vi.fn(),
+}));
+vi.mock("../../update/installation-identity.js", async (original) => ({
+  ...(await original<typeof import("../../update/installation-identity.js")>()),
+  admitNodeOnlyTrialRetirement: boundary.admit,
+  retireNodeOnlyPendingTrial: boundary.retire,
 }));
 vi.mock("./update-command-database-context.js", () => ({
   inspectUpdateDatabaseContexts: boundary.contexts,
@@ -119,3 +126,49 @@ it.each([
     );
   },
 );
+
+it.each([
+  ["retires the admitted trial after a package finish", "npm", "skipped", true],
+  ["keeps the trial when the finish reports an error", "npm", "error", false],
+  ["never admits a trial for a Git install", "git", "skipped", false],
+] as const)("%s", async (_name, mode, status, retired) => {
+  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+  const root = "/target/install";
+  const trial = { runId: "trial" };
+  boundary.contexts.mockResolvedValue({
+    foreground: true,
+    services: new Map(),
+    contexts: [{ env: {}, configSnapshot: { sourceConfig: {}, config: {}, valid: true } }],
+  });
+  boundary.admit.mockResolvedValue(trial);
+  boundary.finish.mockResolvedValue({ status });
+  const refuseUpdate = vi.fn();
+  await finishAlreadyCurrentUpdate({
+    managedServiceRootRedirect: null,
+    ...finishParams({
+      root,
+      configSnapshot: createTestConfigSnapshot({}),
+      result: updateResult({
+        status: "skipped",
+        mode,
+        root,
+        reason: "already-current",
+        before: { version: "2026.9.5" },
+        after: { version: "2026.9.5" },
+        durationMs: 0,
+      }),
+      opts: { yes: true, json: true },
+      startedAt: 0,
+    }),
+    invocationCwd: root,
+    stop: vi.fn(),
+    refuseUpdate,
+  });
+  expect(refuseUpdate).not.toHaveBeenCalled();
+  expect(boundary.admit).toHaveBeenCalledTimes(mode === "git" ? 0 : 1);
+  if (retired) {
+    expect(boundary.retire).toHaveBeenCalledExactlyOnceWith(trial, expect.anything());
+  } else {
+    expect(boundary.retire).not.toHaveBeenCalled();
+  }
+});

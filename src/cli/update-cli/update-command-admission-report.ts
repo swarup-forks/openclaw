@@ -22,7 +22,10 @@ import type { UpdateRunResult } from "../../infra/update-runner-types.js";
 import { SystemPackageOwnershipError } from "../../infra/update-system-package-ownership.js";
 import { hasCommandProcessCleanupError } from "../../process/exec-result.js";
 import { defaultRuntime } from "../../runtime.js";
-import { isNodeOnlyUpdateInstallation } from "../../update/installation-identity.js";
+import {
+  isNodeOnlyUpdateInstallation,
+  readNodeOnlyPendingTrial,
+} from "../../update/installation-identity.js";
 import { hasReleaseUpdateOwner } from "../../update/store.js";
 import { formatCliCommand } from "../command-format.js";
 import { exitCliAfterOutput } from "../one-shot-exit.js";
@@ -140,8 +143,9 @@ export async function tryRunReleaseUpdateCommand(
     if (
       !resume &&
       prepared.installKind === "package" &&
-      !owned &&
-      (await isNodeOnlyUpdateInstallation(env))
+      (owned
+        ? !switching && (await readNodeOnlyPendingTrial(prepared.discoveredRoot, env)) !== undefined
+        : await isNodeOnlyUpdateInstallation(env))
     ) {
       return false;
     }

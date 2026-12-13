@@ -5,14 +5,29 @@ import { git } from "../../agents/worktrees/git-fixture.test-support.js";
 import type * as ServiceModule from "../../daemon/service.js";
 import type * as LockProcessModule from "../../infra/gateway-lock-process.js";
 import type * as LockModule from "../../infra/gateway-lock.js";
+import type { PackageUpdateTransaction } from "../../infra/package-update-swap-contract.js";
+import { UpdatePreMutationError } from "../../infra/update-pre-mutation-error.js";
+import { createUpdateRun } from "../../infra/update-run-ledger.js";
+import { getUpdateRun } from "../../infra/update-run-reader.js";
 import type * as RecoveryAdmissionModule from "../../infra/update-run-recovery-admission.js";
+import { ABANDONED_UPDATE_RUN_MS } from "../../infra/update-run-timeouts.js";
+import type { UpdateStepResult } from "../../infra/update-step-result.js";
+import { defaultRuntime } from "../../runtime.js";
 import { createTempHomeEnv, type TempHomeEnv } from "../../test-utils/temp-home.js";
 import type * as ReleaseCliModule from "../../update/cli.js";
 import {
   checkUpdateInstallationSlot,
+  admitNodeOnlyTrialRetirement,
   readGitPinInstallation,
+  retireNodeOnlyTrialOnCommit,
 } from "../../update/installation-identity.js";
-import { readTrial, resolvePrefix } from "../../update/store.js";
+import {
+  acquireUpdateLock,
+  readTrial,
+  resolvePrefix,
+  writeTrial,
+  type Trial,
+} from "../../update/store.js";
 import * as gatewayProbe from "../daemon-cli/restart-health-probe.js";
 import type * as SharedModule from "./shared.js";
 import type * as AdmissionModule from "./update-command-admission-report.js";
@@ -22,6 +37,7 @@ import type * as EngineModule from "./update-command-database-engine.js";
 import type * as ImmutableModule from "./update-command-immutable.js";
 import type * as InitializationModule from "./update-command-initialization.js";
 import type * as RunModule from "./update-command-run.js";
+import { admitUpdateCommandRun } from "./update-command-run.js";
 import { updateCommand } from "./update-command.js";
 
 const defaultFacts = vi.hoisted(() => ({
@@ -232,6 +248,193 @@ it.each(["package", "git"] as const)(
       expect(release).not.toHaveBeenCalled();
     }
     await expect(fs.stat(resolvePrefix())).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
+async function unstartedTrial(patch: Partial<Trial> = {}) {
+  const run = createUpdateRun({ trigger: "cli", before: { version: "1.0.0" } });
+  const trial: Trial = {
+    v: 2,
+    runId: run.runId,
+    phase: "pending",
+    target: "releases/staged/openclaw",
+    previous: facts.root,
+    version: "1.0.1",
+    createdAt: 0,
+    attempts: 0,
+    ...patch,
+  };
+  await writeTrial(trial);
+  return trial;
+}
+
+it("routes a node-only package with an unstarted Gateway trial to its installer unchanged", async () => {
+  facts.gateway = false;
+  facts.node = true;
+  const trial = await unstartedTrial();
+  await updateCommand({ ...options(), dryRun: true });
+  await updateCommand(options());
+  expect(legacy).toHaveBeenCalledTimes(2);
+  expect(release).not.toHaveBeenCalled();
+  expect(await readTrial()).toEqual(trial);
+  expect(getUpdateRun(trial.runId)).toMatchObject({ status: "running" });
+});
+
+function packageTransaction(step?: Pick<UpdateStepResult, "exitCode" | "advisory">) {
+  const complete = vi.fn<PackageUpdateTransaction["complete"]>(async () =>
+    step
+      ? { name: "package-backup-retention", command: "", cwd: "", durationMs: 0, ...step }
+      : undefined,
+  );
+  const transaction: PackageUpdateTransaction = {
+    backupRoot: "/backup",
+    rollback: async () => {
+      throw new Error("not used");
+    },
+    complete,
+  };
+  return { transaction, complete };
+}
+
+it.each([
+  ["the package commits", undefined],
+  ["a clean backup retention", { exitCode: 0 }],
+  [
+    "a recoverable cleanup advisory",
+    { exitCode: 1, advisory: { kind: "recoverable-maintenance", message: "cleanup pending" } },
+  ],
+] as const)("retires the original unstarted Gateway trial after %s", async (_name, step) => {
+  facts.gateway = false;
+  facts.node = true;
+  const trial = await unstartedTrial();
+  const { transaction, complete } = packageTransaction(step);
+  retireNodeOnlyTrialOnCommit(transaction, trial);
+  expect(await readTrial()).toEqual(trial);
+  await transaction.complete({ activationVerified: true }, () => {});
+  expect(complete).toHaveBeenCalledOnce();
+  expect(await readTrial()).toBeNull();
+  expect(getUpdateRun(trial.runId)).toMatchObject({ status: "failed", reason: "interrupted" });
+});
+
+it.each([
+  ["rollback or unverified activation", false, undefined],
+  ["failed backup retention", true, { exitCode: 1 }],
+  ["backup retention without an exit code", true, { exitCode: null }],
+] as const)("keeps the trial after %s", async (_name, activationVerified, step) => {
+  facts.gateway = false;
+  facts.node = true;
+  const trial = await unstartedTrial();
+  const { transaction } = packageTransaction(step);
+  retireNodeOnlyTrialOnCommit(transaction, trial);
+  await transaction.complete({ activationVerified }, () => {});
+  expect(await readTrial()).toEqual(trial);
+  expect(getUpdateRun(trial.runId)).toMatchObject({ status: "running" });
+});
+
+it.each([
+  ["a newer trial", "Another Gateway update now owns this installation and was left in place"],
+  [
+    "a running update",
+    "If OpenClaw still runs from the same package path, run openclaw update again with a release that includes this fix to retire it. Otherwise, check openclaw update status before starting a Gateway.",
+  ],
+] as const)("leaves %s in place after the package commits", async (name, warning) => {
+  facts.gateway = false;
+  facts.node = true;
+  const trial = await unstartedTrial();
+  const { transaction } = packageTransaction();
+  retireNodeOnlyTrialOnCommit(transaction, trial);
+  const newer = name === "a newer trial" ? await unstartedTrial() : undefined;
+  const lock = newer ? undefined : await acquireUpdateLock({ runId: "other", deadlineMs: 60_000 });
+  const error = vi.spyOn(defaultRuntime, "error").mockImplementation(() => {});
+  try {
+    await transaction.complete({ activationVerified: true }, () => {});
+  } finally {
+    if (lock?.acquired) {
+      await lock.release();
+    }
+  }
+  expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(warning));
+  expect(error.mock.calls[0]?.[0]).not.toMatch(newer ? /again/ : /now owns/);
+  expect(await readTrial()).toEqual(newer ?? trial);
+  expect(getUpdateRun(trial.runId)).toMatchObject({ status: "running" });
+});
+
+it.each(["moved", "missing"] as const)(
+  "does not admit a trial whose package root is %s",
+  async (kind) => {
+    facts.gateway = false;
+    facts.node = true;
+    const previous = path.join(path.dirname(facts.root), "openclaw@0.9.0");
+    if (kind === "moved") {
+      await packageAt(previous);
+    }
+    const trial = await unstartedTrial({ previous });
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + ABANDONED_UPDATE_RUN_MS + 1_000);
+    await expect(admitNodeOnlyTrialRetirement(facts.root)).resolves.toBeUndefined();
+    expect(await readTrial()).toEqual(trial);
+    expect(getUpdateRun(trial.runId)).toMatchObject({ status: "running" });
+  },
+);
+
+it.each([
+  ["a Gateway definition", { gateway: true }, {}],
+  ["a started trial", {}, { phase: "trial", attempts: 1 }],
+  ["another installation", {}, { previous: "/elsewhere/openclaw" }],
+  ["a serving release slot", { slot: true }, {}],
+] as const)("does not admit a trial for %s", async (_name, host, patch) => {
+  facts.gateway = "gateway" in host;
+  facts.node = true;
+  if ("slot" in host) {
+    await converted();
+  }
+  const trial = await unstartedTrial(patch);
+  await expect(admitNodeOnlyTrialRetirement(facts.root)).resolves.toBeUndefined();
+  expect(await readTrial()).toEqual(trial);
+});
+
+it("refuses a recently active trial before the swap until Doctor treats it as abandoned", async () => {
+  facts.gateway = false;
+  facts.node = true;
+  const trial = await unstartedTrial();
+  const refusal = admitNodeOnlyTrialRetirement(facts.root);
+  await expect(refusal).rejects.toBeInstanceOf(UpdatePreMutationError);
+  await expect(refusal).rejects.toThrow(/run openclaw update again after \d{4}-/);
+  expect(await readTrial()).toEqual(trial);
+  expect(getUpdateRun(trial.runId)).toMatchObject({ status: "running" });
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + ABANDONED_UPDATE_RUN_MS + 1_000);
+  await expect(admitNodeOnlyTrialRetirement(facts.root)).resolves.toEqual(trial);
+});
+
+it.each([
+  ["keeps the eligible trial's run", false, "running"],
+  ["supersedes it on a Gateway host", true, "failed"],
+] as const)("an aged dry run %s", async (_name, gateway, status) => {
+  facts.gateway = gateway;
+  facts.node = true;
+  const trial = await unstartedTrial();
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + ABANDONED_UPDATE_RUN_MS + 1_000);
+  await admitUpdateCommandRun({ env: process.env, opts: { dryRun: true }, root: facts.root });
+  expect(getUpdateRun(trial.runId)).toMatchObject({ status });
+  expect(await readTrial()).toEqual(trial);
+});
+
+it.each(["requested", "stored"] as const)(
+  "keeps a %s dev switch with an unstarted trial on the release owner",
+  async (source) => {
+    facts.gateway = false;
+    facts.node = true;
+    if (source === "stored") {
+      facts.storedChannel = "dev";
+    }
+    const trial = await unstartedTrial();
+    await updateCommand({
+      ...options(),
+      ...(source === "requested" ? { channel: "dev" } : {}),
+      restart: false,
+    });
+    expect(release).toHaveBeenCalledOnce();
+    expect(legacy).not.toHaveBeenCalled();
+    expect(await readTrial()).toEqual(trial);
   },
 );
 
