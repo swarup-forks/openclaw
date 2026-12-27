@@ -197,6 +197,7 @@ it("previews five ordered pull requests only in desktop Details", async () => {
   flush();
   expect(links()).toEqual(all);
   expect(more.textContent).toBe("Show less");
+  more.focus();
   more.click();
   flush();
   expect(links()).toEqual(preview);
